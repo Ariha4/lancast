@@ -55,9 +55,11 @@ model as SSH host keys.
 | 11 | Slow-loris: connect and send nothing | Timeout on every blocking read, including the TLS handshake | `transfer.py: FileReceiverServer` | `test_stalled_connection_times_out` |
 | 12 | Thread exhaustion: open hundreds of connections | At most 8 concurrent transfers; extra connections are closed immediately | `transfer.py: serve_forever` | `test_connections_beyond_concurrency_cap_are_dropped` |
 | 13 | Crashing the handler with bad bytes | Invalid UTF-8 filenames become a `ProtocolError`, which the server handles | `transfer.py: receive_file` | `test_invalid_utf8_filename_raises_protocol_error` |
-| 14 | Half-written files left after a dropped connection | Partial files are deleted when a transfer fails | `transfer.py: receive_file` | `test_interrupted_transfer_leaves_no_partial_file` |
+| 14 | A half-written or damaged file passes for a complete one | Bytes go to a hidden partial file, which gets its real name only once its SHA-256 matches | `transfer.py: _receive_payload`, `_move_into_place` | `test_interrupted_transfer_leaves_no_partial_file`, `test_corrupt_partial_is_caught_deleted_and_recoverable` |
 | 15 | Malformed beacons poisoning the peer list or the terminal | Port must be an int in 1-65535; names stripped of non-printable characters (no ANSI escape injection) and capped at 64 chars; bad fingerprints dropped | `discovery.py: parse_beacon` | `test_beacon_with_invalid_port_is_dropped`, `test_beacon_name_cannot_inject_terminal_escape_codes` |
 | 16 | Another local user reads my private key | Key file created with mode `0600` before any bytes are written; `~/.lancast` is `0700` | `identity.py` | `test_private_key_is_readable_only_by_owner` |
+| 17 | A trusted peer tampers with, or probes for, another peer's partial upload | Partials are keyed by the sender's certificate fingerprint as well as the content hash | `partials.py: claim_partial` | `test_one_peer_cannot_resume_another_peers_partial` |
+| 18 | Abandoned partial uploads fill the disk | At most 3 per sender, and none older than 7 days, enforced when a transfer starts | `partials.py: _prune` | `test_abandoned_partials_are_bounded_per_sender_and_by_age` |
 
 ## Out of scope (known limits)
 

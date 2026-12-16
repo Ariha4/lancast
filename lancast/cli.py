@@ -16,7 +16,7 @@ from lancast.identity import (
     format_fingerprint,
     load_or_create_identity,
 )
-from lancast.transfer import DEFAULT_TCP_PORT, FileReceiverServer, ProtocolError, send_file_to_peer
+from lancast.transfer import DEFAULT_TCP_PORT, FileReceiverServer, ProtocolError, TransferInterrupted, send_file_to_peer
 from lancast.trust import DEFAULT_MAX_FILE_BYTES, TrustStore
 
 BYTES_PER_MB = 1024 * 1024
@@ -170,7 +170,7 @@ def cmd_send(args: argparse.Namespace) -> None:
     identity = load_or_create_identity(home_dir, _local_hostname())
     trust_store = TrustStore(home_dir)
     try:
-        receiver = send_file_to_peer(
+        result = send_file_to_peer(
             args.host,
             args.port,
             file_path,
@@ -178,10 +178,14 @@ def cmd_send(args: argparse.Namespace) -> None:
             trust_store=trust_store,
             expected_fingerprint=args.fingerprint,
         )
+    except TransferInterrupted as error:
+        print(f"error: {error}\nRun the same command again to continue where it stopped.", file=sys.stderr)
+        sys.exit(1)
     except (IdentityError, ProtocolError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         sys.exit(1)
-    print(f"Sent {file_path.name} to {receiver.name} ({args.host}:{args.port})")
+    resumed = f", resumed after {result.resumed_from / BYTES_PER_MB:.1f} MB" if result.resumed_from else ""
+    print(f"Sent {file_path.name} to {result.receiver.name} ({args.host}:{args.port}){resumed}")
 
 
 def build_parser() -> argparse.ArgumentParser:

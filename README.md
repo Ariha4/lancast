@@ -25,10 +25,11 @@ framing protocol on top of raw sockets (inside the TLS session):
 
 ```
 sender   -> [4 bytes: filename length N] [N bytes: filename, utf-8]
-            [8 bytes: payload length M]
+            [8 bytes: payload length M] [32 bytes: SHA-256 of the payload]
 receiver -> [1 byte: status]          accept, or why it refused
-sender   -> [M bytes: file contents]  only if accepted
-receiver -> [1 byte: status]          written to disk, or failed
+            [8 bytes: offset K]       only if accepted: bytes it already has
+sender   -> [M - K bytes: file contents from offset K]
+receiver -> [1 byte: status]          hash matched and file saved, or failed
 ```
 
 The status byte after the header lets the receiver refuse a transfer (not
@@ -37,6 +38,24 @@ allowed, too large, bad filename) before the sender streams any of the file.
 `_recv_exact()` handles the fact that a single `socket.recv()` call is only
 a *maximum* read size — TCP can (and does, under load) deliver a sender's
 single `write()` across multiple `recv()` calls on the receiving end.
+
+### Resuming interrupted transfers
+
+Incoming bytes go to `<dest>/.lancast-partial/<sender fingerprint>-<sha256>.part`.
+If the connection drops, that file stays. When the sender runs the same command
+again, the receiver replies with how many bytes it already has and only the rest
+is sent. An edited file has a different hash, so it starts from zero.
+
+The file gets its real name only after its SHA-256 matches, so a half-finished
+or damaged file never shows up under the name you're waiting for. Partials are
+kept for up to 7 days and at most 3 per sender; both limits are applied when the
+next transfer starts.
+
+### Protocol version
+
+This framing is `lancast/2`. Both sides advertise it with ALPN during the TLS
+handshake (the same extension browsers use to pick HTTP/2) and refuse a peer that
+doesn't, so 0.3 can't exchange files with 0.2 or older. Update both devices together.
 
 Discovery beacons are sent as JSON over UDP broadcast on port `50999`, tagged
 with a magic string so non-LANCast UDP traffic on the same port is ignored.
@@ -80,6 +99,8 @@ lancast discover --seconds 5
 
 # Send a file (optionally pin the receiver's fingerprint)
 lancast send 192.168.1.42 ./photo.jpg --port 51000 --fingerprint <their fingerprint>
+
+# Connection dropped? Run the same send command again to continue where it stopped
 
 # Stop trusting a device
 lancast revoke <fingerprint>

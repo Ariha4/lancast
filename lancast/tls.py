@@ -20,6 +20,10 @@ import ssl
 from lancast.identity import Identity, IdentityError, fingerprint_from_der
 from lancast.trust import TrustStore
 
+# Agreed during the handshake (ALPN, the extension browsers use to choose
+# HTTP/2). Bump it whenever the framing in transfer.py changes incompatibly.
+ALPN_PROTOCOL = "lancast/2"
+
 
 class NoTrustedPeersError(IdentityError):
     """Raised when the trust store is empty, so every peer would be rejected."""
@@ -35,6 +39,7 @@ def _base_context(protocol: int, identity: Identity, trust_store: TrustStore) ->
     context.load_cert_chain(certfile=str(identity.cert_path), keyfile=str(identity.key_path))
     context.load_verify_locations(cadata=trusted_certs)
     context.verify_mode = ssl.CERT_REQUIRED
+    context.set_alpn_protocols([ALPN_PROTOCOL])
     return context
 
 
