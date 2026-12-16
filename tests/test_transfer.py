@@ -1,3 +1,4 @@
+import hashlib
 import socket
 import struct
 import threading
@@ -8,6 +9,8 @@ import pytest
 
 from lancast.transfer import (
     FILENAME_LEN_FMT,
+    HASH_BYTES,
+    OFFSET_FMT,
     PAYLOAD_LEN_FMT,
     STATUS_BAD_FRAME,
     STATUS_FMT,
@@ -16,6 +19,7 @@ from lancast.transfer import (
     ProtocolError,
     TransferRefused,
     _recv_exact,
+    open_for_sending,
     receive_file,
     send_file,
 )
@@ -35,13 +39,18 @@ def _socket_pair() -> tuple[socket.socket, socket.socket]:
     return client, server
 
 
+def _send_path(sock: socket.socket, file_path: Path) -> None:
+    with open_for_sending(file_path) as outgoing:
+        send_file(sock, outgoing)
+
+
 def test_send_and_receive_round_trip(tmp_path: Path) -> None:
     src_file = tmp_path / "hello.txt"
     src_file.write_text("hello over TCP")
 
     client, server = _socket_pair()
     try:
-        sender_thread = threading.Thread(target=send_file, args=(client, src_file))
+        sender_thread = threading.Thread(target=_send_path, args=(client, src_file))
         sender_thread.start()
 
         dest_dir = tmp_path / "received"
@@ -66,7 +75,7 @@ def test_receive_file_strips_path_components(tmp_path: Path) -> None:
         name_bytes = b"../../evil.txt"
         header = struct.pack(FILENAME_LEN_FMT, len(name_bytes)) + name_bytes
         payload = b"binary data"
-        header += struct.pack(PAYLOAD_LEN_FMT, len(payload))
+        header += struct.pack(PAYLOAD_LEN_FMT, len(payload)) + hashlib.sha256(payload).digest()
 
         def _send_raw():
             client.sendall(header)
@@ -93,7 +102,7 @@ def test_receive_file_raises_on_early_close(tmp_path: Path) -> None:
         # Send a header promising more bytes than we actually send, then close.
         name_bytes = b"partial.txt"
         header = struct.pack(FILENAME_LEN_FMT, len(name_bytes)) + name_bytes
-        header += struct.pack(PAYLOAD_LEN_FMT, 1000)
+        header += struct.pack(PAYLOAD_LEN_FMT, 1000) + bytes(HASH_BYTES)
         client.sendall(header)
         client.sendall(b"only a few bytes")
         client.close()
@@ -142,9 +151,9 @@ def test_recv_exact_across_multiple_packets(tmp_path: Path) -> None:
 
 # ---------- regression tests for receiver hardening ----------
 
-def _send_header(client: socket.socket, name_bytes: bytes, payload_len: int) -> None:
+def _send_header(client: socket.socket, name_bytes: bytes, payload_len: int, payload: bytes = b"") -> None:
     header = struct.pack(FILENAME_LEN_FMT, len(name_bytes)) + name_bytes
-    header += struct.pack(PAYLOAD_LEN_FMT, payload_len)
+    header += struct.pack(PAYLOAD_LEN_FMT, payload_len) + hashlib.sha256(payload).digest()
     client.sendall(header)
 
 
@@ -187,7 +196,7 @@ def test_backslash_path_components_are_stripped(tmp_path: Path) -> None:
     """Windows-style separators must be stripped too, whatever OS receives."""
     client, server = _socket_pair()
     try:
-        _send_header(client, b"..\\..\\evil.txt", 4)
+        _send_header(client, b"..\\..\\evil.txt", 4, b"data")
         client.sendall(b"data")
         received_path = receive_file(server, tmp_path / "received")
         assert received_path == tmp_path / "received" / "evil.txt"
@@ -216,7 +225,7 @@ def test_existing_file_is_never_overwritten(tmp_path: Path) -> None:
 
     client, server = _socket_pair()
     try:
-        _send_header(client, b"report.txt", 3)
+        _send_header(client, b"report.txt", 3, b"new")
         client.sendall(b"new")
         received_path = receive_file(server, dest_dir)
         assert received_path.name == "report (1).txt"
@@ -277,15 +286,23 @@ def test_connections_beyond_concurrency_cap_are_dropped(make_device, running_ser
 # ---------- the file or the destination changes under us ----------
 
 class _ShrinkingFile:
-    """Stands in for a file that a sender stat()s at N bytes, but which some
-    other process truncates before all N bytes are read."""
+    """Stands in for a file that is intact while the sender hashes it, but which
+    some other process truncates before it has been sent."""
 
     def __init__(self, real_path: Path, readable_bytes: int) -> None:
         self._handle = open(real_path, "rb")
-        self._left = readable_bytes
+        self._readable_bytes = readable_bytes
+        self._left: float = float("inf")
+        self._seeks = 0
+
+    def seek(self, offset: int) -> None:
+        self._handle.seek(offset)
+        self._seeks += 1
+        if self._seeks == 2:  # first seek starts the hashing pass, second the sending pass
+            self._left = self._readable_bytes
 
     def read(self, size: int) -> bytes:
-        data = self._handle.read(min(size, self._left))
+        data = self._handle.read(int(min(size, self._left)))
         self._left -= len(data)
         return data
 
@@ -316,7 +333,7 @@ def test_sender_stops_at_declared_size_when_file_grows(tmp_path: Path, monkeypat
     client, server = _socket_pair()
     server.settimeout(2)
     try:
-        sender_thread = threading.Thread(target=send_file, args=(client, src_file))
+        sender_thread = threading.Thread(target=_send_path, args=(client, src_file))
         sender_thread.start()
         received_path = receive_file(server, tmp_path / "received")
         sender_thread.join(timeout=2)
@@ -362,7 +379,7 @@ def test_sender_reports_file_that_shrinks_mid_send(tmp_path: Path, monkeypatch) 
     receiver_thread.start()
     try:
         with pytest.raises(ProtocolError, match="shrank"):
-            send_file(client, src_file)
+            _send_path(client, src_file)
         client.close()  # what send_file_to_peer's `with` block does on error
         receiver_thread.join(timeout=2)
         assert receiver_errors, "receiver should see the connection drop"
@@ -399,15 +416,15 @@ def test_sender_gets_protocol_error_when_receiver_drops_mid_payload(tmp_path: Pa
     client, server = _socket_pair()
     try:
         def _accept_then_vanish() -> None:
-            _recv_exact(server, struct.calcsize(FILENAME_LEN_FMT) + len(b"big.bin") + struct.calcsize(PAYLOAD_LEN_FMT))
-            server.sendall(struct.pack(STATUS_FMT, 0))
+            _recv_exact(server, struct.calcsize(FILENAME_LEN_FMT) + len(b"big.bin") + struct.calcsize(PAYLOAD_LEN_FMT) + HASH_BYTES)
+            server.sendall(struct.pack(STATUS_FMT, 0) + struct.pack(OFFSET_FMT, 0))
             server.close()
 
         receiver_thread = threading.Thread(target=_accept_then_vanish)
         receiver_thread.start()
         client.settimeout(5)
         with pytest.raises(ProtocolError):
-            send_file(client, src_file)
+            _send_path(client, src_file)
         receiver_thread.join(timeout=2)
     finally:
         client.close()

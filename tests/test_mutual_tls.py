@@ -35,9 +35,9 @@ def test_trusted_peers_transfer_a_file(tmp_path, make_device, running_server) ->
     server = running_server(receiver)
 
     source_file = _make_file(tmp_path, "notes.txt", 2000)
-    reached = send_file_to_peer("127.0.0.1", server.port, source_file, sender.identity, sender.trust_store)
+    result = send_file_to_peer("127.0.0.1", server.port, source_file, sender.identity, sender.trust_store)
 
-    assert reached.fingerprint == receiver.identity.fingerprint
+    assert result.receiver.fingerprint == receiver.identity.fingerprint
     received_path, sender_entry = server.wait_for_received(1)[0]
     assert received_path.read_bytes() == source_file.read_bytes()
     assert sender_entry.fingerprint == sender.identity.fingerprint
