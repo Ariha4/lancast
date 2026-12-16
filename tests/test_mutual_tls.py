@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from lancast import transfer
 from lancast.identity import IdentityError
 from lancast.tls import NoTrustedPeersError
 from lancast.transfer import (
@@ -132,3 +133,22 @@ def test_empty_trust_store_refuses_to_build_a_context(tmp_path, make_device) -> 
     lonely = make_device("lonely")
     with pytest.raises(NoTrustedPeersError):
         send_file_to_peer("127.0.0.1", 1, _make_file(tmp_path, "x.txt", 1), lonely.identity, lonely.trust_store)
+
+
+def test_older_lancast_is_refused_with_a_clear_message(tmp_path, make_device, running_server, monkeypatch) -> None:
+    """A peer that doesn't negotiate our protocol version would misread the frame."""
+    receiver = make_device("receiver")
+    sender = make_device("sender")
+    _trust_each_other(receiver, sender)
+    server = running_server(receiver)
+    real_make_context = transfer.make_server_context
+
+    def without_alpn(identity, trust_store):
+        context = real_make_context(identity, trust_store)
+        context.set_alpn_protocols([])
+        return context
+
+    monkeypatch.setattr(transfer, "make_server_context", without_alpn)
+    with pytest.raises(ProtocolError, match="Update LANCast"):
+        send_file_to_peer("127.0.0.1", server.port, _make_file(tmp_path, "x.txt", 10), sender.identity, sender.trust_store)
+    assert not (tmp_path / "received" / "x.txt").exists()

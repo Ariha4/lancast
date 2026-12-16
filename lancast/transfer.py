@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import BinaryIO, Callable
 
 from lancast.identity import Identity, IdentityError, normalize_fingerprint
-from lancast.tls import make_client_context, make_server_context, peer_fingerprint
+from lancast.tls import ALPN_PROTOCOL, make_client_context, make_server_context, peer_fingerprint
 from lancast.trust import DEFAULT_MAX_FILE_BYTES, TrustedPeer, TrustStore
 
 DEFAULT_TCP_PORT = 51000
@@ -253,6 +253,12 @@ def receive_file(
 
 # ---------- client ----------
 
+def _require_same_protocol(tls_socket: ssl.SSLSocket) -> None:
+    """Refuse a LANCast that frames files differently, instead of misreading it."""
+    if tls_socket.selected_alpn_protocol() != ALPN_PROTOCOL:
+        raise ProtocolError(f"The other device doesn't speak {ALPN_PROTOCOL}. Update LANCast on both devices.")
+
+
 def send_file_to_peer(
     host: str,
     port: int,
@@ -272,6 +278,7 @@ def send_file_to_peer(
                 raise IdentityError("Receiver's certificate is not in the trust store")
             if expected_fingerprint is not None and normalize_fingerprint(expected_fingerprint) != receiver_fingerprint:
                 raise IdentityError(f"Connected to {receiver.name}, not the peer you asked for")
+            _require_same_protocol(tls_socket)
             try:
                 send_file(tls_socket, file_path)
             except ProtocolError as error:
@@ -362,6 +369,7 @@ class FileReceiverServer:
                         # Possible if the peer was revoked between building the
                         # context and finishing the handshake.
                         raise IdentityError("Sender is not trusted")
+                    _require_same_protocol(tls_socket)
                     dest_path = receive_file(
                         tls_socket,
                         self.dest_dir,
